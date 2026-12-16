@@ -39,7 +39,6 @@ from portal.room_setup import (
     engine_catalog,
     parse_plan,
 )
-from portal.routers import admin
 from portal.transcription.constants import ALLOWED_MODELS, ProviderEnum
 from portal.transcription.vocabulary import load_vocabulary_terms
 
@@ -704,11 +703,10 @@ async def test_editing_opens_with_the_rooms_current_setup(admin_cookie, event_ro
 
 
 @pytest.mark.anyio
-async def test_editing_changes_booths_but_keeps_live_ones(admin_cookie, event_room, monkeypatch):
+async def test_editing_keeps_existing_booths_and_adds_requested_ones(admin_cookie, event_room):
     event, room = event_room
     async with get_session() as s:
         await create_booth(s, event_id=event.id, room_id=room.id, language_code="de", language_name="German")
-    monkeypatch.setattr(admin, "_live_booth_codes", lambda slug, room_id, codes: frozenset({"de"}))
     data = {"display_name": "Main Hall", "spoken_language": "en", "languages": ["es"], "delivery_es": INTERPRETER}
     async with _client() as c:
         resp = await c.post(
@@ -719,10 +717,50 @@ async def test_editing_changes_booths_but_keeps_live_ones(admin_cookie, event_ro
             follow_redirects=False,
         )
         assert resp.status_code == 303
-        assert "updated=1" in resp.headers["location"] and "kept_live=de" in resp.headers["location"]
-        page = await c.get(resp.headers["location"], cookies=admin_cookie)
-    assert await _booth_codes(room.id) == ["de", "es"]
-    assert "German booth is live right now" in page.text
+        assert "updated=1" in resp.headers["location"]
+        assert "kept_live=" not in resp.headers["location"]
+    assert await _booth_codes(room.id) == ["de", "es", "fr"]
+
+
+@pytest.mark.anyio
+async def test_existing_audio_sources_survive_room_setup_and_listener_visits(admin_cookie, event_room):
+    event, room = event_room
+    async with get_session() as session:
+        await create_booth(session, event_id=event.id, room_id=room.id, language_code="de", language_name="German")
+        db_event = await session.get(Event, event.id)
+        db_event.listener_join_code = "ROOM42"
+
+    data = {
+        "display_name": "Main Hall",
+        "spoken_language": "en",
+        "languages": ["es"],
+        "delivery_es": INTERPRETER,
+    }
+    async with _client() as client:
+        save = await client.post(
+            f"/admin/events/{event.id}/rooms/{room.id}/setup",
+            data=data,
+            headers=ORIGIN,
+            cookies=admin_cookie,
+            follow_redirects=False,
+        )
+        edit_form = await client.get(f"/admin/events/{event.id}/rooms/{room.id}/setup", cookies=admin_cookie)
+        pages = [
+            await client.get(f"/listener/{event.slug}?code=ROOM42"),
+            await client.get(f"/listener/{event.slug}"),
+            await client.get(f"/listener/{event.slug}"),
+        ]
+
+    assert save.status_code == 303
+    assert edit_form.status_code == 200
+    assert "Existing interpreter audio sources remain available when you save." in edit_form.text
+    assert "data-live-codes=" not in edit_form.text
+    assert all(page.status_code == 200 for page in pages)
+    for page in pages:
+        assert '"language_code": "fr"' in page.text
+        assert '"language_code": "de"' in page.text
+        assert '"language_code": "es"' in page.text
+    assert await _booth_codes(room.id) == ["de", "es", "fr"]
 
 
 @pytest.mark.anyio
@@ -746,7 +784,7 @@ async def test_editing_keeps_a_fine_tuned_model_for_the_same_provider(admin_cook
     db_room = await _room(room.id)
     assert db_room.floor_translation_model == "custom-local-model"
     assert db_room.floor_translation_enabled and not db_room.floor_tts_enabled
-    assert await _booth_codes(room.id) == []
+    assert await _booth_codes(room.id) == ["fr"]
     assert await _ai_codes(room.id) == {"es"}
 
 
@@ -840,7 +878,7 @@ async def test_one_room_can_mix_ai_voice_and_ai_text(admin_cookie, event_room):
     assert db_room.floor_translation_enabled and db_room.floor_tts_enabled
     assert await _ai_codes(room.id) == {"de", "fr"}
     assert await _voice_codes(room.id) == {"fr"}
-    assert await _booth_codes(room.id) == []
+    assert await _booth_codes(room.id) == ["fr"]
     # Reopening the setup shows each language as it was saved.
     assert re.search(r'name="delivery_de" value="ai_text" required\s+checked', page.text)
     assert re.search(r'name="delivery_fr" value="ai_voice" required\s+checked', page.text)
